@@ -9,10 +9,13 @@
 #include <string.h>
 #include "ips.h"
 
+
+#define FLASH_TIMEOUT_VALUE              50000U /* 50 s */
+
 #define MSP_ADDRESS 0x08000000
 
 #define BANK_1_STACK_2_ADDRESS 0x08020000
-#define BANK_2_ADDRESS 0x08100000
+#define BANK_2_ADDRESS 0x08120000   // FIXME Don't hard-code
 #define SD_BOOTLOADER_ADDRESS 0x08032000
 
 // Other software (like retro-go) should set this value
@@ -37,8 +40,73 @@ static inline void set_bootloader(uint32_t address){
 }
 
 /*Light sanity checks on what a good stack-pointer and program counter look like */
-static inline bool is_valid(uint32_t pc, uint32_t sp){
+static inline bool is_valid(uint32_t target){
+    uint32_t *addr;
+    if (READ_BIT(FLASH->OPTCR, /* FIXME FLASH_OPTCR_SWAP_BANK*/ 0x80000000) == 0U) {
+        addr = (uint32_t*) target;
+    } else {
+        addr = (uint32_t*) (target & 0xFFEFFFFF);
+    }
+    uint32_t sp = *addr;
+    uint32_t pc = *(addr + 1);
     return ((sp >> 24) == 0x20 ) && ((pc >> 24) == 0x08);
+}
+
+static bool ensure_unswapped_banks() {
+    if (READ_BIT(FLASH->OPTCR, /* FIXME FLASH_OPTCR_SWAP_BANK*/ 0x80000000) == 0U) {
+        return false;
+    } else {
+        HAL_FLASH_OB_Unlock();
+        /* Clear SWAP_BANK Bit */
+        CLEAR_BIT(FLASH->OPTSR_PRG, /* FIXME FLASH_OPTSR_SWAP_BANK_OPT*/ 0x80000000);
+        HAL_StatusTypeDef status = FLASH_OB_WaitForLastOperation((uint32_t)FLASH_TIMEOUT_VALUE);
+        if (status != HAL_OK) {
+            // TODO Handle error, abort launch?
+        }
+        HAL_FLASH_OB_Launch();
+        return true;
+    }
+}
+
+static bool ensure_swapped_banks() {
+    if (READ_BIT(FLASH->OPTCR, /* FIXME FLASH_OPTCR_SWAP_BANK*/ 0x80000000) != 0U) {
+        return false;
+    } else {
+        HAL_FLASH_OB_Unlock();
+        /* Set SWAP_BANK Bit */
+        SET_BIT(FLASH->OPTSR_PRG, /* FIXME FLASH_OPTSR_SWAP_BANK_OPT*/ 0x80000000);
+        HAL_StatusTypeDef status = FLASH_OB_WaitForLastOperation((uint32_t)FLASH_TIMEOUT_VALUE);
+        if (status != HAL_OK) {
+            // TODO Handle error, abort launch?
+        }
+        HAL_FLASH_OB_Launch();
+        return true;
+    }
+}
+
+static void start_ofw() {
+    // Make sure the banks are swapped as expected
+    if ((READ_REG(FLASH->BOOT_CUR) & 0xffff0000) != 0x1ff00000) {
+        // Zelda, intflash banks must be swapped
+        if (ensure_swapped_banks()) NVIC_SystemReset();
+    } else {
+        // Mario, intflash banks must not be swapped
+        if (ensure_unswapped_banks()) NVIC_SystemReset();
+    }
+    *BOOTLOADER_MAGIC_ADDRESS = 0;
+    start_app(stock_Reset_Handler, *(uint32_t *) MSP_ADDRESS);
+    while(1);
+}
+
+static void start_alt_fw(uint32_t target) {
+    uint32_t sp = ((uint32_t*)target)[0];
+    uint32_t pc = ((uint32_t*)target)[1];
+    if (!is_valid(target)) start_ofw();
+    // Intflash banks must not be swapped
+    if (ensure_unswapped_banks()) NVIC_SystemReset();
+    *BOOTLOADER_MAGIC_ADDRESS = 0;
+    start_app((void (* const)(void)) pc, (uint32_t) sp);
+    while(1);
 }
 
 /**
@@ -50,11 +118,7 @@ static inline bool is_valid(uint32_t pc, uint32_t sp){
  */
 void bootloader(){
     if(*BOOTLOADER_MAGIC_ADDRESS == BOOTLOADER_MAGIC_FORCE) {
-        *BOOTLOADER_MAGIC_ADDRESS = 0;
-        uint32_t sp = (*BOOTLOADER_JUMP_ADDRESS)[0];
-        uint32_t pc = (*BOOTLOADER_JUMP_ADDRESS)[1];
-        if (!is_valid(pc, sp)) goto start_ofw;
-        start_app((void (* const)(void)) pc, (uint32_t) sp);
+        start_alt_fw(*BOOTLOADER_JUMP_ADDRESS);
     }
 
     HAL_Init();
@@ -82,30 +146,20 @@ void bootloader(){
     }
 
     if(*BOOTLOADER_MAGIC_ADDRESS == BOOTLOADER_MAGIC) {
-        *BOOTLOADER_MAGIC_ADDRESS = 0;
-        uint32_t sp = (*BOOTLOADER_JUMP_ADDRESS)[0];
-        uint32_t pc = (*BOOTLOADER_JUMP_ADDRESS)[1];
-        if (!is_valid(pc, sp)) goto start_ofw;
-        start_app((void (* const)(void)) pc, (uint32_t) sp);
+        start_alt_fw(*BOOTLOADER_JUMP_ADDRESS);
     }
 
 
     if(HAL_RTCEx_BKUPRead(&hrtc, RTC_BKP_DR0) == BOOTLOADER_MAGIC){
 #if SD_BOOTLOADER
-        uint32_t sp = *((uint32_t*)SD_BOOTLOADER_ADDRESS);
-        uint32_t pc = *((uint32_t*)SD_BOOTLOADER_ADDRESS + 1);
+        uint32_t target = SD_BOOTLOADER_ADDRESS;
 #else
-        uint32_t sp = *((uint32_t*)BANK_2_ADDRESS);
-        uint32_t pc = *((uint32_t*)BANK_2_ADDRESS + 1);
+        uint32_t target = BANK_2_ADDRESS;
 #endif
-
-        if (!is_valid(pc, sp)) goto start_ofw;
-        start_app((void (* const)(void)) pc, (uint32_t) sp);
+        start_alt_fw(target);
     }
 
-start_ofw:
-    start_app(stock_Reset_Handler, *(uint32_t *) MSP_ADDRESS);
-    while(1);
+    start_ofw();
 }
 
 
@@ -172,10 +226,7 @@ gamepad_t read_buttons() {
 #else
         target_address = BANK_2_ADDRESS;
 #endif
-        uint32_t sp = *target_address;
-        uint32_t pc = *(target_address + 1);
-
-        if(is_valid(pc, sp)){
+        if(is_valid(target_address)){
             set_bootloader(target_address);
             NVIC_SystemReset();
         }
